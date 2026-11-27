@@ -26,9 +26,9 @@ IN_AUDIO_DTYPE        = 'F32'                         # ['F16', 'F32', 'INT16'] 
 OUT_AUDIO_DTYPE       = 'F32'                         # ['F16', 'F32', 'INT16'] dtype of the ONNX model's output audio tensor. Default 'INT16'.
 BATCH_WINDOW_SECONDS  = 1.5                           # Minimum input length (seconds) that triggers window folding.
 USE_BATCH_FOLD        = False                         # If true, batch-fold always enabled (requires DYNAMIC_AXES=False + IN==MODEL==OUT rate + INPUT_AUDIO_LENGTH >= BATCH_WINDOW_SECONDS*IN_SAMPLE_RATE).
-AUTO_DELAY_ALIGN      = True                          # Auto-align bulk latency between near-end and far-end in the STFT domain.
+AUTO_DELAY_ALIGN      = True                          # Auto-align bulk + sub-sample fractional latency between near-end and far-end.
 NUM_TDE_LAGS          = 96                            # Search range in STFT frames (96 frames * 10 ms = 0 to 950 ms).
-TARGET_TDE_LAG        = 1                             # Frames of the measured delay kept after alignment, so the far-end still leads the echo; 0 aligns the direct path.
+TARGET_TDE_LAG        = 0                             # Frames of the measured delay kept after alignment; 0 directly aligns the direct path.
 
 # Fixed SDAEC model and ONNX export parameters.
 DYNAMIC_AXES          = False
@@ -43,16 +43,18 @@ INV_INT16             = float(1.0 / 32768.0)
 
 # Derived export dimensions.
 onnx_model_Metadata   = str(metadata_path_for_model(onnx_model_A))
-STATIC_SIGNAL_LENGTH  = None if DYNAMIC_AXES else (INPUT_AUDIO_LENGTH + 2 * (NFFT // 2) - NFFT) // HOP_LENGTH + 1
-MAX_SIGNAL_LENGTH     = 2048 if DYNAMIC_AXES else STATIC_SIGNAL_LENGTH
 FOLD_WINDOW_LENGTH    = ((int(BATCH_WINDOW_SECONDS * MODEL_SAMPLE_RATE) + HOP_LENGTH - 1) // HOP_LENGTH) * HOP_LENGTH
 EXPORT_AUDIO_LENGTH   = (((INPUT_AUDIO_LENGTH + FOLD_WINDOW_LENGTH - 1) // FOLD_WINDOW_LENGTH) * FOLD_WINDOW_LENGTH) if USE_BATCH_FOLD else INPUT_AUDIO_LENGTH
 STATIC_MODEL_BATCH    = None if DYNAMIC_AXES else (EXPORT_AUDIO_LENGTH // FOLD_WINDOW_LENGTH if USE_BATCH_FOLD else 1)
+MODEL_AUDIO_LENGTH    = (
+    FOLD_WINDOW_LENGTH if USE_BATCH_FOLD
+    else (EXPORT_AUDIO_LENGTH if IN_SAMPLE_RATE == MODEL_SAMPLE_RATE
+          else int(math.floor(EXPORT_AUDIO_LENGTH * (1.0 / (IN_SAMPLE_RATE / float(MODEL_SAMPLE_RATE))))))
+)
+STATIC_SIGNAL_LENGTH  = None if DYNAMIC_AXES else (MODEL_AUDIO_LENGTH + 2 * (NFFT // 2) - NFFT) // HOP_LENGTH + 1
+MAX_SIGNAL_LENGTH     = 2048 if DYNAMIC_AXES else STATIC_SIGNAL_LENGTH
 if DYNAMIC_AXES:
     raise ValueError("The optimized SDAEC exporter requires a static audio-length profile; export separate fixed profiles instead.")
-if USE_BATCH_FOLD:
-    STATIC_SIGNAL_LENGTH = (FOLD_WINDOW_LENGTH + 2 * (NFFT // 2) - NFFT) // HOP_LENGTH + 1
-    MAX_SIGNAL_LENGTH = STATIC_SIGNAL_LENGTH
 
 
 class AlphaPredictor(torch.nn.Module):
@@ -348,17 +350,24 @@ class CH_LSTM_F(torch.nn.Module):
 
 
 class SDAEC(torch.nn.Module):
-    def __init__(self, iccrn, alpha_predictor, custom_stft, nfft, k, max_len, in_sample_rate, out_sample_rate, use_batch_fold=False, fold_window=0, auto_delay_align=True, num_tde_lags=64, target_tde_lag=0):
+    def __init__(self, iccrn, alpha_predictor, custom_stft, nfft, k, max_len, in_sample_rate, out_sample_rate, use_batch_fold=False, fold_window=0, auto_delay_align=True, num_tde_lags=64, target_tde_lag=0, model_audio_length=0):
         super(SDAEC, self).__init__()
         self.iccrn = iccrn
         self.use_batch_fold = use_batch_fold          # Fold long near/far inputs into fixed windows batched on dim0
         self.fold_window = fold_window                # Per-window length (model-rate samples) used when folding
         self.custom_stft = custom_stft
+        self.model_audio_length = model_audio_length or (
+            fold_window if use_batch_fold
+            else (EXPORT_AUDIO_LENGTH if in_sample_rate == MODEL_SAMPLE_RATE
+                  else int(math.floor(EXPORT_AUDIO_LENGTH * (1.0 / (in_sample_rate / float(MODEL_SAMPLE_RATE))))))
+            // (STATIC_MODEL_BATCH or 1)
+        )
         self.auto_delay_align = auto_delay_align
         if self.auto_delay_align:
             self.bulk_delay_align = DynamicDelayAlign(
                 nfft, HOP_LENGTH, MODEL_SAMPLE_RATE, STATIC_SIGNAL_LENGTH,
                 batch=STATIC_MODEL_BATCH, residual_delay=target_tde_lag, num_lags=num_tde_lags,
+                return_subhop=True, backfill=True, audio_length=self.model_audio_length,
             )
         self.input_pcm_scale_folded = "int" in IN_AUDIO_DTYPE.lower() and custom_stft.input_scale != 1.0
         self.output_pcm_scale_folded = (
@@ -424,7 +433,10 @@ class SDAEC(torch.nn.Module):
             mix_comp, far_comp = pair_comp.chunk(2, dim=0)
 
         if self.auto_delay_align:
-            far_comp = self.bulk_delay_align(mix_comp, far_comp)
+            segment_lags, subhop_shift = self.bulk_delay_align.estimate(mix_comp, far_comp)
+            far_shifted = self.bulk_delay_align.align_waveform(audio_pair[batch:], subhop_shift)
+            far_comp = self.custom_stft(far_shifted).view(batch, 2, NFFT // 2 + 1, frames)
+            far_comp = self.bulk_delay_align.warp(far_comp, segment_lags)
 
         pair_aligned = torch.cat([mix_comp, far_comp], dim=0)
         frame_power = pair_aligned.square().sum(dim=(1, 2)).view(2, batch, frames).transpose(0, 1)
@@ -487,7 +499,7 @@ def main():
             # Do not fold 32767 into COLA normalization: edge reciprocals exceed five
             # million and are clipped by FP16 conversion. Scale the waveform afterward.
             output_scale=1.0,
-            output_length=FOLD_WINDOW_LENGTH if USE_BATCH_FOLD else int(round(EXPORT_AUDIO_LENGTH * MODEL_SAMPLE_RATE / IN_SAMPLE_RATE)),
+            output_length=MODEL_AUDIO_LENGTH,
         ).eval()
         iccrn = NET(max_frames=MAX_SIGNAL_LENGTH, custom_istft=custom_istft)
         iccrn.load_state_dict(torch.load(project_path + '/Model/ICCRN.ckpt', map_location='cpu'), strict=False)
@@ -504,6 +516,7 @@ def main():
             iccrn, alpha_predictor, custom_stft, NFFT, ALPHA_K, MAX_SIGNAL_LENGTH,
             IN_SAMPLE_RATE, OUT_SAMPLE_RATE, USE_BATCH_FOLD, FOLD_WINDOW_LENGTH,
             auto_delay_align=AUTO_DELAY_ALIGN, num_tde_lags=NUM_TDE_LAGS, target_tde_lag=TARGET_TDE_LAG,
+            model_audio_length=MODEL_AUDIO_LENGTH,
         )
         if "32" in IN_AUDIO_DTYPE:
             IN_TORCH_DTYPE = torch.float32
@@ -538,7 +551,7 @@ def main():
         globals(), producer=Path(__file__).name, model_name="SDAEC", task="aec", model_family="sdaec",
         max_dynamic_audio_seconds=30, normalize_audio_default=False, input_channels=1, output_channels=1,
         num_audio_inputs=2, feature_kind="stft_alpha_predictor", center_pad=True, pad_mode="constant",
-        extra={"alpha_k": ALPHA_K, "auto_delay_align": AUTO_DELAY_ALIGN, "delay_align": "gcc_phat_segment_tracking",
+        extra={"alpha_k": ALPHA_K, "auto_delay_align": AUTO_DELAY_ALIGN, "delay_align": "analytic_gcc_phat_subhop_tracking",
                "num_tde_lags": NUM_TDE_LAGS, "target_tde_lag": TARGET_TDE_LAG},
     )
     stamp_export_metadata(onnx_model_A, model_metadata, OPSET)

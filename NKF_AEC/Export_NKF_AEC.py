@@ -1,4 +1,5 @@
 import gc
+import math
 import subprocess
 import sys
 import tempfile
@@ -30,8 +31,8 @@ USE_BATCH_FOLD      = False          # Batch-fold long audio into fixed windows.
 BATCH_WINDOW_SECONDS = 1.5           # Minimum input length (seconds) that triggers window folding.
 IN_AUDIO_DTYPE      = 'F32'          # ['F16', 'F32', 'INT16']
 OUT_AUDIO_DTYPE     = 'F32'          # ['F16', 'F32', 'INT16']
-AUTO_DELAY_ALIGN    = True           # Track and align the near/far bulk delay per segment inside the graph; the 4-frame Kalman filter only spans 64 ms.
-TARGET_TDE_LAG      = 1              # Frames of the measured delay kept after alignment; 0 aligns the direct path.
+AUTO_DELAY_ALIGN    = True           # Track and align the near/far bulk + sub-sample delay inside the graph; the 4-frame Kalman filter only spans 64 ms.
+TARGET_TDE_LAG      = 0              # Frames of the measured delay kept after alignment; 0 directly aligns the direct path.
 
 # Fixed NKF model, STFT, and ONNX export parameters.
 DYNAMIC_AXES        = False          # NKF supports static axes only.
@@ -51,10 +52,12 @@ INV_INT16           = float(1.0 / 32768.0)
 onnx_model_Metadata = str(metadata_path_for_model(onnx_model_A))
 FOLD_WINDOW_LENGTH  = ((int(BATCH_WINDOW_SECONDS * MODEL_SAMPLE_RATE) + HOP_LENGTH - 1) // HOP_LENGTH) * HOP_LENGTH
 EXPORT_AUDIO_LENGTH = (((INPUT_AUDIO_LENGTH + FOLD_WINDOW_LENGTH - 1) // FOLD_WINDOW_LENGTH) * FOLD_WINDOW_LENGTH) if USE_BATCH_FOLD else INPUT_AUDIO_LENGTH
-MAX_SIGNAL_LENGTH   = INPUT_AUDIO_LENGTH // HOP_LENGTH + 1
-if USE_BATCH_FOLD:
-    # NKF sees one window per batch row and needs the exact per-window frame count.
-    MAX_SIGNAL_LENGTH = FOLD_WINDOW_LENGTH // HOP_LENGTH + 1
+MODEL_AUDIO_LENGTH  = (
+    FOLD_WINDOW_LENGTH if USE_BATCH_FOLD
+    else (EXPORT_AUDIO_LENGTH if IN_SAMPLE_RATE == MODEL_SAMPLE_RATE
+          else int(math.floor(EXPORT_AUDIO_LENGTH * (1.0 / (IN_SAMPLE_RATE / float(MODEL_SAMPLE_RATE))))))
+)
+MAX_SIGNAL_LENGTH   = MODEL_AUDIO_LENGTH // HOP_LENGTH + 1
 
 
 class ComplexGRU_Real(nn.Module):
@@ -213,11 +216,17 @@ class NKF(nn.Module):
         self.kg_net = KGNet_Real(L, fc_dim, rnn_layers, rnn_dim, self.model_batch)
         self.n_freq = NFFT // 2 + 1  # 513 frequency bins
         self.max_frames = max_frames
+        self.model_audio_length = (
+            fold_window if use_batch_fold
+            else (EXPORT_AUDIO_LENGTH if in_sample_rate == MODEL_SAMPLE_RATE
+                  else int(math.floor(EXPORT_AUDIO_LENGTH * (1.0 / (in_sample_rate / float(MODEL_SAMPLE_RATE))))))
+        )
         self.auto_delay_align = auto_delay_align
         if auto_delay_align:
             self.delay_align = DynamicDelayAlign(
                 NFFT, HOP_LENGTH, MODEL_SAMPLE_RATE, max_frames,
                 batch=self.model_batch, residual_delay=target_tde_lag,
+                return_subhop=True, backfill=True, audio_length=self.model_audio_length,
             )
         self.input_pcm_scale_folded = "int" in IN_AUDIO_DTYPE.lower() and custom_stft.input_scale != 1.0
         self.output_pcm_scale_folded = "int" in OUT_AUDIO_DTYPE.lower() and custom_istft.output_scale != 1.0
@@ -266,7 +275,6 @@ class NKF(nn.Module):
             far_end_audio = far_end_audio.reshape(-1, 1, self.fold_window)
             near_end_audio = near_end_audio.reshape(-1, 1, self.fold_window)
         b = self.model_batch
-        audio_len = far_end_audio.shape[-1] if DYNAMIC_AXES else INPUT_AUDIO_LENGTH
         audio_pair = torch.cat([far_end_audio, near_end_audio], dim=0).float()
         if self.resample_before_centering:
             audio_pair = torch.nn.functional.interpolate(
@@ -291,8 +299,13 @@ class NKF(nn.Module):
         ref_real, mic_real = pair_real.split(b, dim=0)
         ref_imag, mic_imag = pair_imag.split(b, dim=0)
         if self.auto_delay_align:
-            ref_comp = self.delay_align(torch.stack([mic_real, mic_imag], dim=1),
-                                        torch.stack([ref_real, ref_imag], dim=1))
+            segment_lags, subhop_shift = self.delay_align.estimate(
+                torch.stack([mic_real, mic_imag], dim=1),
+                torch.stack([ref_real, ref_imag], dim=1),
+            )
+            far_shifted = self.delay_align.align_waveform(audio_pair[:b], subhop_shift)
+            ref_real, ref_imag = self.custom_stft(far_shifted)
+            ref_comp = self.delay_align.warp(torch.stack([ref_real, ref_imag], dim=1), segment_lags)
             ref_real, ref_imag = ref_comp.unbind(dim=1)
 
         T = ref_real.shape[2] if DYNAMIC_AXES else self.max_frames
@@ -396,12 +409,11 @@ class NKF(nn.Module):
         out_imag = mic_imag - echo_hat_imag  # (1, F, T)
 
         # ISTFT
-        aec_results = self.custom_istft(out_real, out_imag)  # (1, 1, audio_len)
+        aec_results = self.custom_istft(out_real, out_imag)  # (b, 1, model_audio_len)
+        aec_results = aec_results[..., :self.model_audio_length]
 
         if self.use_batch_fold:
             aec_results = aec_results.reshape(1, 1, -1)
-
-        aec_results = aec_results[..., :audio_len]
 
         if self.output_resample_before_pcm:
             aec_results = torch.nn.functional.interpolate(
@@ -563,7 +575,7 @@ def main():
         max_dynamic_audio_seconds=4, normalize_audio_default=False, input_channels=1, output_channels=1,
         num_audio_inputs=2, feature_kind="stft_kalman_filter", center_pad=True, pad_mode="constant",
         extra={"filter_order": FILTER_ORDER, "fc_dim": FC_DIM, "rnn_layers": RNN_LAYERS, "rnn_dim": RNN_DIM,
-               "auto_delay_align": AUTO_DELAY_ALIGN, "delay_align": "gcc_phat_segment_tracking",
+               "auto_delay_align": AUTO_DELAY_ALIGN, "delay_align": "analytic_gcc_phat_subhop_tracking",
                "target_tde_lag": TARGET_TDE_LAG},
     )
     stamp_export_metadata(onnx_model_A, model_metadata, OPSET)

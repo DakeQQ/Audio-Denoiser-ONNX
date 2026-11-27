@@ -1,4 +1,5 @@
 import gc
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -29,8 +30,8 @@ IN_AUDIO_DTYPE       = 'F32'                                                    
 OUT_AUDIO_DTYPE      = 'F32'                                                                      # ['F16', 'F32', 'INT16'] dtype of the ONNX model's output audio tensor. Default 'INT16'.
 USE_BATCH_FOLD       = False                                                                      # Batch-fold long audio into fixed windows.
 BATCH_WINDOW_SECONDS = 1.5                                                                        # Minimum input length (seconds) that triggers window folding.
-AUTO_DELAY_ALIGN     = True                                                                       # Track and align the near/far bulk delay per segment inside the graph (static profiles only).
-TARGET_TDE_LAG       = 1                                                                          # Frames of the measured delay kept after alignment; 0 aligns the direct path.
+AUTO_DELAY_ALIGN     = True                                                                       # Track and align the near/far bulk + sub-sample delay inside the graph (static profiles only).
+TARGET_TDE_LAG       = 0                                                                          # Frames of the measured delay kept after alignment; 0 directly aligns the direct path.
 
 # Fixed Deep Echo model and ONNX export parameters.
 OPSET                = 20                                                                         # ONNX opset.
@@ -50,7 +51,11 @@ if USE_BATCH_FOLD:
     MAX_SIGNAL_LENGTH = FOLD_WINDOW_LENGTH // HOP_LENGTH + 10  # Per-window STFT frame count (+margin); the default 128 would truncate a folded window's backend STFT.
 
 MODEL_BATCH_SIZE     = EXPORT_AUDIO_LENGTH // FOLD_WINDOW_LENGTH if USE_BATCH_FOLD else 1
-MODEL_AUDIO_LENGTH   = FOLD_WINDOW_LENGTH if USE_BATCH_FOLD else (EXPORT_AUDIO_LENGTH * MODEL_SAMPLE_RATE) // IN_SAMPLE_RATE
+MODEL_AUDIO_LENGTH   = (
+    FOLD_WINDOW_LENGTH if USE_BATCH_FOLD
+    else (EXPORT_AUDIO_LENGTH if IN_SAMPLE_RATE == MODEL_SAMPLE_RATE
+          else int(math.floor(EXPORT_AUDIO_LENGTH * (1.0 / (IN_SAMPLE_RATE / float(MODEL_SAMPLE_RATE))))))
+)
 MODEL_STFT_FRAMES    = (MODEL_AUDIO_LENGTH + 2 * (NFFT // 2) - NFFT) // HOP_LENGTH + 1
 STATIC_AUDIO_LENGTH  = 0 if DYNAMIC_AXES else MODEL_AUDIO_LENGTH
 STATIC_STFT_FRAMES   = 0 if DYNAMIC_AXES else MODEL_STFT_FRAMES
@@ -362,14 +367,15 @@ class DeepEchoAEC(torch.nn.Module):
         self.input_scale_folded = input_scale_folded
         self.auto_delay_align = auto_delay_align
         if auto_delay_align:
-            if not model_frames:
-                raise ValueError('AUTO_DELAY_ALIGN requires a static STFT frame count (DYNAMIC_AXES=False).')
+            if not model_frames or not model_audio_length:
+                raise ValueError('AUTO_DELAY_ALIGN requires a static audio/STFT profile (DYNAMIC_AXES=False).')
             self.delay_align = DynamicDelayAlign(
                 NFFT, HOP_LENGTH, MODEL_SAMPLE_RATE, model_frames,
                 batch=model_batch_size, residual_delay=target_tde_lag,
+                return_subhop=True, backfill=True, audio_length=model_audio_length,
             )
         if not input_scale_folded:
-            self.inv_int16 = torch.tensor([INV_INT16], dtype=torch.float16 if OUT_AUDIO_DTYPE == 'F16' else torch.float32)
+            self.inv_int16 = torch.tensor([INV_INT16], dtype=torch.float32)
         self.output_pcm_scale = 32767.0
         self.in_sample_rate = in_sample_rate
         self.out_sample_rate = out_sample_rate
@@ -413,8 +419,11 @@ class DeepEchoAEC(torch.nn.Module):
         # [near_real, far_real, near_imag, far_imag].
         spec_input = packed_pair.reshape(self.model_batch_size, 2, 2, self.n_freq, frames)
         if self.auto_delay_align:
-            near_comp, far_comp = spec_input.unbind(dim=1)
-            far_comp = self.delay_align(near_comp, far_comp)
+            near_comp, far_raw = spec_input.unbind(dim=1)
+            segment_lags, subhop_shift = self.delay_align.estimate(near_comp, far_raw)
+            far_shifted = self.delay_align.align_waveform(audio_pair[:, 1:2, :], subhop_shift)
+            far_comp = self.custom_stft(far_shifted).reshape(self.model_batch_size, 2, self.n_freq, frames)
+            far_comp = self.delay_align.warp(far_comp, segment_lags)
             spec_input = torch.stack([near_comp, far_comp], dim=1)
         spec_input = spec_input.permute(0, 2, 1, 3, 4).reshape(self.model_batch_size, 4, self.n_freq, frames)
         aec_results = self.iccrn(spec_input)
@@ -527,7 +536,7 @@ def main():
         max_dynamic_audio_seconds=30, normalize_audio_default=False, batch_fold_inference_default=False,
         input_channels=1, output_channels=1, num_audio_inputs=2, feature_kind="stft", center_pad=True,
         pad_mode="constant", extra={"echo_order": ECHO_ORDER, "auto_delay_align": AUTO_DELAY_ALIGN,
-                                   "delay_align": "gcc_phat_segment_tracking", "target_tde_lag": TARGET_TDE_LAG},
+                                   "delay_align": "analytic_gcc_phat_subhop_tracking", "target_tde_lag": TARGET_TDE_LAG},
     )
     stamp_export_metadata(onnx_model_A, model_metadata, OPSET)
     print(f"Metadata saved to: {onnx_model_Metadata}")

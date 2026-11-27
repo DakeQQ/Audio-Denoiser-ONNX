@@ -41,7 +41,7 @@ OUTPUT_VAD_RESULT    = False                          # If true, expose the DFSM
 USE_BATCH_FOLD       = True                           # If true, batch-fold always enabled (requires DYNAMIC_AXES=False + IN==MODEL==OUT rate + INPUT_AUDIO_LENGTH >= BATCH_WINDOW_SECONDS*IN_SAMPLE_RATE).
 BATCH_WINDOW_SECONDS = 1.5                            # Minimum input length (seconds) that triggers window folding.
 INPUT_AUDIO_LENGTH   = 32000                          # Maximum input audio length: the length of the audio input signal (in samples) is recommended to be greater than 4096. Higher values yield better quality. It is better to set an integer multiple of the NFFT value.
-AUTO_DELAY_ALIGN     = True                           # Track and align the near/far bulk delay per segment before the light AEC backend (static profiles only).
+AUTO_DELAY_ALIGN     = True                           # Track and align the near/far bulk + sub-sample delay inside the light AEC backend (static profiles only).
 
 # VAD post-processing settings.
 FUSION_THRESHOLD    = 0.3                             # Merge adjacent speech segments separated by no more than this many seconds.
@@ -156,8 +156,11 @@ def stft_frame_count(audio_length: int, n_fft: int, hop_length: int, center_pad:
     return (padded_length - n_fft) // hop_length + 1
 
 
-MODEL_AUDIO_LENGTH = FOLD_WINDOW_LENGTH if USE_BATCH_FOLD else int(
-    round(INPUT_AUDIO_LENGTH * MODEL_SAMPLE_RATE / IN_SAMPLE_RATE))
+MODEL_AUDIO_LENGTH = (
+    FOLD_WINDOW_LENGTH if USE_BATCH_FOLD
+    else (INPUT_AUDIO_LENGTH if IN_SAMPLE_RATE == MODEL_SAMPLE_RATE
+          else int(math.floor(INPUT_AUDIO_LENGTH * (1.0 / (IN_SAMPLE_RATE / float(MODEL_SAMPLE_RATE))))))
+)
 MODEL_BATCH = EXPORT_AUDIO_LENGTH // FOLD_WINDOW_LENGTH if USE_BATCH_FOLD else 1
 MASK_FRAMES_A2 = stft_frame_count(MODEL_AUDIO_LENGTH, NFFT_A2, HOP_LENGTH_A, False)
 BACKEND_FRAMES_B = stft_frame_count(MODEL_AUDIO_LENGTH, NFFT_B, HOP_LENGTH_B, True)
@@ -522,7 +525,8 @@ with torch.inference_mode():
         light_aec = m.SDAEC(
             iccrn.float().eval(), alpha_predictor.float().eval(), custom_stft_B, NFFT_B, m.ALPHA_K,
             BACKEND_FRAMES_B, MODEL_SAMPLE_RATE, MODEL_SAMPLE_RATE,
-            auto_delay_align=AUTO_DELAY_ALIGN, num_tde_lags=m.NUM_TDE_LAGS, target_tde_lag=TARGET_TDE_LAG)
+            auto_delay_align=AUTO_DELAY_ALIGN, num_tde_lags=m.NUM_TDE_LAGS, target_tde_lag=TARGET_TDE_LAG,
+            model_audio_length=MODEL_AUDIO_LENGTH)
     elif LIGHT_AEC_MODEL == 'Deep_Echo':
         iccrn = m.NET(
             order=ECHO_ORDER, custom_istft=custom_istft_B,
@@ -628,7 +632,7 @@ model_metadata = build_audio_metadata_from_globals(
         "speaking_score": SPEAKING_SCORE, "silence_score": SILENCE_SCORE,
         "look_ahead_seconds": LOOK_AHEAD, "fusion_threshold_seconds": FUSION_THRESHOLD,
         "min_speech_duration_seconds": MIN_SPEECH_DURATION,
-        "auto_delay_align": AUTO_DELAY_ALIGN, "delay_align": "gcc_phat_segment_tracking",
+        "auto_delay_align": AUTO_DELAY_ALIGN, "delay_align": "analytic_gcc_phat_subhop_tracking",
         "target_tde_lag": TARGET_TDE_LAG,
     },
 )
